@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>个性化音乐生成 · 封闭内测永久入口</title>
+  <style>
+    :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:18px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }
+    .card { width:100%; max-width:460px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:22px; }
+    h1 { margin:0 0 8px; font-size:1.18rem; }
+    .muted { color:var(--muted); font-size:0.9rem; line-height:1.55; }
+    .box { margin-top:14px; padding:12px; border-radius:10px; background:#0d1117; border:1px solid var(--border); font-size:0.92rem; }
+    .row { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+    input, button, a.btn { font:inherit; border-radius:8px; border:1px solid var(--border); padding:9px 12px; text-decoration:none; }
+    input { flex:1; min-width:180px; background:#0d1117; color:var(--text); }
+    button, a.btn { background:#1f6feb; border-color:#388bfd; color:#fff; cursor:pointer; font-weight:600; display:inline-block; text-align:center; }
+    button.sec { background:#21262d; border-color:var(--border); color:var(--text); }
+    .hidden { display:none; }
+    .ok { color:var(--ok); }
+    .warn { color:var(--warn); }
+  </style>
+</head>
+<body>
+<div class="card">
+  <h1>个性化音乐生成 · 封闭内测永久入口</h1>
+  <p class="muted">本页面为永久固定门牌号：无论后台隧道如何重连，点这里都会自动跳转到最新在线地址，并尽量为你保留专属邀请码登录状态。</p>
+  <div id="statusBox" class="box">正在验证加密入口并检测内测主机状态…</div>
+
+  <div id="keyPrompt" class="hidden" style="margin-top:12px;">
+    <div class="muted">请从群里复制完整的内测直达链接（含 <code>#k=...</code>），或手动粘贴群访问口令：</div>
+    <div class="row">
+      <input id="keyInput" placeholder="输入群访问口令 (k)">
+      <button id="btnSaveKey">进入内测</button>
+    </div>
+  </div>
+
+  <div id="manualActions" class="row hidden">
+    <a id="btnOpenDirect" class="btn" href="#">立即进入内测站</a>
+    <button id="btnRetry" class="sec">重新检测</button>
+  </div>
+
+  <div class="box" style="margin-top:16px;">
+    <div class="muted">可选：记住我的专属邀请码（如 <code>FRIEND-BETA-01</code>），下次换通道时自动免输找回已生成的音乐：</div>
+    <div class="row">
+      <input id="codeInput" placeholder="例如 FRIEND-BETA-01">
+      <button id="btnSaveCode" class="sec">记住邀请码</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const K_STORE = 'pmg_portal_gate_k_v1';
+const C_STORE = 'pmg_portal_friend_code_v1';
+const $ = id => document.getElementById(id);
+
+function hexToBytes(hex) {
+  const clean = (hex || '').trim().toLowerCase();
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function concatBytes(...arrs) {
+  const total = arrs.reduce((s, a) => s + a.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const a of arrs) { out.set(a, off); off += a.length; }
+  return out;
+}
+
+async function decryptEndpoint(doc, keyHex) {
+  const keyBytes = hexToBytes(keyHex);
+  const nonce = hexToBytes(doc.nonce);
+  const ct = hexToBytes(doc.ct);
+  const mac = hexToBytes(doc.mac);
+  if (!keyBytes || !nonce || !ct || !mac) throw new Error('口令格式无效');
+
+  const hKey = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify('HMAC', hKey, mac, concatBytes(nonce, ct));
+  if (!ok) throw new Error('访问口令校验未通过，请确认复制了群里的完整链接');
+
+  const ks = new Uint8Array(Math.ceil(ct.length / 32) * 32);
+  for (let blk = 0; blk * 32 < ct.length; blk++) {
+    const ctr = new Uint8Array(4);
+    new DataView(ctr.buffer).setUint32(0, blk, false);
+    const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', concatBytes(keyBytes, nonce, ctr)));
+    ks.set(dig, blk * 32);
+  }
+  const pt = new Uint8Array(ct.length);
+  for (let i = 0; i < ct.length; i++) pt[i] = ct[i] ^ ks[i];
+  const url = new TextDecoder().decode(pt).trim().replace(/\/+$/, '');
+  if (!/^https:\/\//.test(url)) throw new Error('解密结果异常');
+  return url;
+}
+
+async function runPortal() {
+  const hashP = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+  let k = (hashP.get('k') || '').trim();
+  let code = (hashP.get('code') || '').trim();
+  if (k) { try { localStorage.setItem(K_STORE, k); } catch (_) {} }
+  else { try { k = localStorage.getItem(K_STORE) || ''; } catch (_) {} }
+  if (code) { try { localStorage.setItem(C_STORE, code); } catch (_) {} }
+  else { try { code = localStorage.getItem(C_STORE) || ''; } catch (_) {} }
+  if (code) $('codeInput').value = code;
+
+  if (!k) {
+    $('statusBox').innerHTML = '<span class="warn">缺少群访问口令</span>，请点击群里发送的完整固定链接，或在下方粘贴口令。';
+    $('keyPrompt').classList.remove('hidden');
+    return;
+  }
+  $('keyPrompt').classList.add('hidden');
+  $('statusBox').textContent = '正在获取最新在线通道…';
+
+  try {
+    const resp = await fetch('./endpoint.json?t=' + Date.now(), { cache: 'no-store' });
+    if (!resp.ok) throw new Error('无法拉取通道配置 (HTTP ' + resp.status + ')');
+    const doc = await resp.json();
+    const baseUrl = await decryptEndpoint(doc, k);
+    const targetUrl = code ? (baseUrl + '/#code=' + encodeURIComponent(code)) : (baseUrl + '/');
+    $('btnOpenDirect').href = targetUrl;
+
+    $('statusBox').textContent = '通道解密成功，正在检测内测主机是否在线…';
+    let healthy = false;
+    try {
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 6000);
+      const hr = await fetch(baseUrl + '/api/health?t=' + Date.now(), { mode: 'cors', cache: 'no-store', signal: ctrl.signal });
+      clearTimeout(tid);
+      healthy = hr.ok;
+    } catch (_) {
+      healthy = false;
+    }
+
+    $('manualActions').classList.remove('hidden');
+    if (healthy) {
+      $('statusBox').innerHTML = '<span class="ok">✅ 内测主机在线！</span> 正在自动进入…（如未跳转请点下方蓝色按钮）';
+      window.location.replace(targetUrl);
+    } else {
+      $('statusBox').innerHTML = '<span class="warn">⏸️ 内测主机当前可能正在休息、重连或切换通道（约 30 秒同步）。</span><br>可以点「重新检测」，或稍后刷新本固定链接即可。';
+    }
+  } catch (e) {
+    $('statusBox').innerHTML = '<span class="warn">入口解析失败：</span>' + (e.message || String(e));
+    $('keyPrompt').classList.remove('hidden');
+  }
+}
+
+$('btnSaveKey').onclick = () => {
+  const k = $('keyInput').value.trim();
+  if (!k) return;
+  try { localStorage.setItem(K_STORE, k); } catch (_) {}
+  runPortal();
+};
+$('btnSaveCode').onclick = () => {
+  const c = $('codeInput').value.trim();
+  try {
+    if (c) localStorage.setItem(C_STORE, c);
+    else localStorage.removeItem(C_STORE);
+  } catch (_) {}
+  $('statusBox').textContent = c ? ('已记住邀请码 ' + c + '，正在重新进入…') : '已清除记住的邀请码。';
+  runPortal();
+};
+$('btnRetry').onclick = runPortal;
+window.addEventListener('DOMContentLoaded', runPortal);
+</script>
+</body>
+</html>
